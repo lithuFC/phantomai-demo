@@ -14,7 +14,7 @@ User Activity → Behavioral Scorer (0–1) → Mamdani Fuzzy Engine (0–100) �
 
 - The **scorer** (`backend/app/scorer.py`) currently uses the **Gemini API** (`google-genai`) as a temporary stand-in. It evaluates behavioral deviation only and never chooses risk or action.
 - The **fuzzy engine** (`backend/app/fuzzy_engine.py`) uses `scikit-fuzzy` with a 27-rule Mamdani controller and centroid defuzzification.
-- Storage uses a single local JSON file (`backend/data/store.json`).
+- Storage uses a local **SQLite database** (`backend/data/phantomai.db`, WAL mode — **no external database keys required**) with `activity_events` (inbound feed queue), `incidents`, and `alerts`.
 
 ---
 
@@ -140,6 +140,21 @@ This verifies:
 | `GET` | `/alerts?acknowledged=` | Lists early-warning and action alerts |
 | `POST` | `/alerts/{id}/acknowledge` | Acknowledges a single alert |
 | `POST` | `/alerts/acknowledge-all` | Acknowledges all unread alerts |
+| `GET` | `/feed/events?status=&limit=` | Reads live SQLite `activity_events` rows & status counts |
+| `POST` | `/feed/events` | Inserts a `PENDING` event row into SQLite `activity_events` |
+| `POST` | `/feed/auto-run` | Runs a bounded auto-feed (`count`: default `10`, `interval_seconds`: default `2`) |
+| `POST` | `/feed/stop` | Stops the auto-feed producer early |
+
+### External SQLite Feeder Script (Zero DB Keys)
+
+To prove PhantomAI watches real database writes made by another process, start the watcher in the dashboard (**Monitor & Alerts → Start Watcher**), then run in a separate terminal:
+
+```bash
+cd backend
+.venv\Scripts\python.exe feed_writer.py --count 10 --interval 2
+```
+
+Every row written into `backend/data/phantomai.db` (`activity_events`) appears as `PENDING`, gets picked up automatically by the watcher, scored, evaluated by the fuzzy engine, and flips to `PROCESSED` with its linked incident ID and early-warning alerts.
 
 ### Early-Warning Notifier Rules
 

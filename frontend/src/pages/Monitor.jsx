@@ -3,14 +3,21 @@ import {
   acknowledgeAlert,
   acknowledgeAllAlerts,
   fetchAlerts,
-  fetchIncidents,
+  fetchFeedEvents,
+  startAutoFeed,
   startMonitor,
   stepMonitor,
+  stopAutoFeed,
   stopMonitor,
 } from "../api.js";
 import ActionBadge from "../components/ActionBadge.jsx";
 
-const INTERVAL_OPTIONS = [3, 6, 10, 20];
+const USER_NAMES = {
+  u1: "Asha Rao",
+  u2: "Vikram Nair",
+  u3: "Meera Kulkarni",
+  u4: "Rohan Desai",
+};
 
 function formatTime(iso) {
   if (!iso) return "—";
@@ -28,31 +35,32 @@ export default function Monitor({
   onToggleDesktopNotify,
   onRefreshAll,
 }) {
-  const [intervalSeconds, setIntervalSeconds] = useState(
-    monitorStatus?.interval_seconds || 6
-  );
+  const [feedCount, setFeedCount] = useState(10);
+  const [feedInterval, setFeedInterval] = useState(2);
   const [filterMode, setFilterMode] = useState("unread");
   const [alerts, setAlerts] = useState([]);
-  const [recentEvents, setRecentEvents] = useState([]);
+  const [feedEvents, setFeedEvents] = useState([]);
+  const [feedCounts, setFeedCounts] = useState({ pending: 0, processed: 0, error: 0, total: 0 });
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState("");
   const [error, setError] = useState("");
 
-  const isRunning = Boolean(monitorStatus?.running);
+  const isWatching = Boolean(monitorStatus?.watcher_running ?? monitorStatus?.running);
+  const isFeeding = Boolean(monitorStatus?.feeder_running);
 
   const loadData = useCallback(async () => {
     try {
       const ackParam = filterMode === "unread" ? false : undefined;
-      const [alertRes, incRes] = await Promise.all([
+      const [alertRes, feedRes] = await Promise.all([
         fetchAlerts(ackParam),
-        fetchIncidents("All"),
+        fetchFeedEvents(undefined, 25),
       ]);
       setAlerts(alertRes.alerts || []);
-      const monitored = (incRes.incidents || []).slice(0, 12);
-      setRecentEvents(monitored);
+      setFeedEvents(feedRes.events || []);
+      setFeedCounts(feedRes.counts || { pending: 0, processed: 0, error: 0, total: 0 });
       setError("");
     } catch (err) {
-      setError(err.message || "Failed to load monitor data.");
+      setError(err.message || "Failed to load database feed data.");
     } finally {
       setLoading(false);
     }
@@ -62,27 +70,45 @@ export default function Monitor({
     loadData();
   }, [loadData, refreshToken]);
 
-  async function handleStart() {
-    setBusyAction("start");
+  async function handleRunAutoFeed() {
+    setBusyAction("auto-feed");
     setError("");
     try {
-      await startMonitor(intervalSeconds);
+      await startAutoFeed(feedCount, feedInterval);
       await onRefreshAll();
+      await loadData();
     } catch (err) {
-      setError(err.message || "Failed to start monitor.");
+      setError(err.message || "Failed to start auto-feed.");
     } finally {
       setBusyAction("");
     }
   }
 
-  async function handleStop() {
-    setBusyAction("stop");
+  async function handleStopAutoFeed() {
+    setBusyAction("stop-feed");
     setError("");
     try {
-      await stopMonitor();
+      await stopAutoFeed();
       await onRefreshAll();
     } catch (err) {
-      setError(err.message || "Failed to pause monitor.");
+      setError(err.message || "Failed to stop auto-feed.");
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleToggleWatcher() {
+    setBusyAction("watcher");
+    setError("");
+    try {
+      if (isWatching) {
+        await stopMonitor();
+      } else {
+        await startMonitor(1.0);
+      }
+      await onRefreshAll();
+    } catch (err) {
+      setError(err.message || "Failed to toggle DB watcher.");
     } finally {
       setBusyAction("");
     }
@@ -96,7 +122,7 @@ export default function Monitor({
       await onRefreshAll();
       await loadData();
     } catch (err) {
-      setError(err.message || "Failed to run monitoring check.");
+      setError(err.message || "Failed to enqueue/process event.");
     } finally {
       setBusyAction("");
     }
@@ -137,39 +163,81 @@ export default function Monitor({
       <section className="panel">
         <div className="panel-header row-between">
           <div>
-            <h2>Automatic Activity Monitor &amp; Early-Warning Notifier</h2>
+            <h2>SQLite Database Feed Watcher &amp; Early-Warning Notifier</h2>
             <p className="muted">
-              Continuously evaluates a simulated demo activity stream and flags{" "}
-              <strong>Escalating Trends</strong>, <strong>Hold</strong>, and{" "}
-              <strong>Block</strong> risks before data exfiltration happens.
+              No database keys needed &mdash; backed by local SQLite (<code>backend/data/phantomai.db</code>).
+              A producer inserts real <strong>PENDING</strong> rows into <code>activity_events</code>; the
+              watcher independently detects, scores, raises early warnings, and marks them <strong>PROCESSED</strong>.
             </p>
           </div>
-          <span className={`monitor-pill ${isRunning ? "pill-live" : "pill-paused"}`}>
-            {isRunning ? "RUNNING" : "PAUSED"}
+          <span className={`monitor-pill ${isWatching ? "pill-live" : "pill-paused"}`}>
+            {isWatching ? "WATCHING DB" : "WATCHER PAUSED"}
           </span>
         </div>
 
         <div className="monitor-controls">
           <div className="control-cluster">
-            {isRunning ? (
+            {isFeeding ? (
               <button
                 type="button"
                 className="btn btn-reject"
-                disabled={busyAction === "stop"}
-                onClick={handleStop}
+                disabled={busyAction === "stop-feed"}
+                onClick={handleStopAutoFeed}
               >
-                {busyAction === "stop" ? "Pausing..." : "Pause Monitoring"}
+                {busyAction === "stop-feed"
+                  ? "Stopping..."
+                  : `Stop Feed (${monitorStatus?.feeder_written ?? 0}/${monitorStatus?.feeder_target ?? feedCount})`}
               </button>
             ) : (
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={busyAction === "start"}
-                onClick={handleStart}
+                disabled={busyAction === "auto-feed"}
+                onClick={handleRunAutoFeed}
               >
-                {busyAction === "start" ? "Starting..." : "Start Auto-Monitor"}
+                {busyAction === "auto-feed"
+                  ? "Starting Feed..."
+                  : `Auto-Run ${feedCount}-Count DB Feed`}
               </button>
             )}
+
+            <label className="inline-label" htmlFor="feed-count">
+              Counts:
+              <input
+                id="feed-count"
+                type="number"
+                min="1"
+                max="100"
+                className="num-sm"
+                value={feedCount}
+                onChange={(e) => setFeedCount(Math.max(1, Math.min(100, Number(e.target.value) || 10)))}
+                disabled={isFeeding}
+              />
+            </label>
+
+            <label className="inline-label" htmlFor="feed-interval">
+              Every:
+              <select
+                id="feed-interval"
+                value={feedInterval}
+                onChange={(e) => setFeedInterval(Number(e.target.value))}
+                disabled={isFeeding}
+              >
+                <option value={1}>1s</option>
+                <option value={2}>2s</option>
+                <option value={3}>3s</option>
+                <option value={5}>5s</option>
+              </select>
+            </label>
+
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busyAction === "watcher"}
+              onClick={handleToggleWatcher}
+            >
+              {isWatching ? "Pause Watcher" : "Start Watcher"}
+            </button>
 
             <button
               type="button"
@@ -177,24 +245,8 @@ export default function Monitor({
               disabled={busyAction === "step"}
               onClick={handleStepOnce}
             >
-              {busyAction === "step" ? "Checking..." : "Check One Event Now"}
+              {busyAction === "step" ? "Processing..." : "Insert & Process 1"}
             </button>
-
-            <label className="inline-label" htmlFor="interval-select">
-              Interval:
-              <select
-                id="interval-select"
-                value={intervalSeconds}
-                onChange={(e) => setIntervalSeconds(Number(e.target.value))}
-                disabled={isRunning}
-              >
-                {INTERVAL_OPTIONS.map((sec) => (
-                  <option key={sec} value={sec}>
-                    Every {sec}s
-                  </option>
-                ))}
-              </select>
-            </label>
           </div>
 
           <div className="control-cluster">
@@ -210,26 +262,38 @@ export default function Monitor({
 
         <div className="monitor-stats">
           <div className="stat-box">
-            <span className="meta-label">Events Checked</span>
-            <strong>{monitorStatus?.events_processed ?? 0}</strong>
+            <span className="meta-label">DB Rows Written (Auto-Feed)</span>
+            <strong>
+              {isFeeding
+                ? `${monitorStatus?.feeder_written ?? 0} / ${monitorStatus?.feeder_target ?? feedCount}`
+                : `${feedCounts.total} total`}
+            </strong>
+          </div>
+          <div className="stat-box">
+            <span className="meta-label">Queue: Pending / Processed / Error</span>
+            <strong>
+              {feedCounts.pending} / {feedCounts.processed} / {feedCounts.error}
+            </strong>
           </div>
           <div className="stat-box">
             <span className="meta-label">Unread Alerts</span>
             <strong>{unreadCount}</strong>
           </div>
           <div className="stat-box">
-            <span className="meta-label">Last Check</span>
+            <span className="meta-label">Last Processed</span>
             <strong>{formatTime(monitorStatus?.last_event_at)}</strong>
           </div>
-          <div className="stat-box">
-            <span className="meta-label">Early-Warning Rule</span>
-            <strong>+15 Risk Jump / 3 Rising / Hold / Block</strong>
-          </div>
+        </div>
+
+        <div className="cli-hint">
+          <strong>External writer test (optional):</strong> Run{" "}
+          <code>python feed_writer.py --count 10 --interval 2</code> inside <code>backend/</code> while{" "}
+          <strong>Start Watcher</strong> is on &mdash; PhantomAI automatically catches rows written directly to SQLite.
         </div>
 
         {(error || monitorStatus?.last_error) && (
           <div className="state-box error-box mt-12" role="alert">
-            <strong>Monitor Error:</strong> {error || monitorStatus?.last_error}
+            <strong>Watcher Error:</strong> {error || monitorStatus?.last_error}
           </div>
         )}
       </section>
@@ -239,7 +303,7 @@ export default function Monitor({
           <div>
             <h2>Early-Warning Alerts ({unreadCount} unread)</h2>
             <p className="muted">
-              Escalating alerts fire even before the risk score crosses Block (75).
+              Escalating alerts fire on +15 risk jumps or 3 rising events <em>before</em> Block (75).
             </p>
           </div>
 
@@ -274,7 +338,7 @@ export default function Monitor({
         ) : alerts.length === 0 ? (
           <div className="state-box">
             {filterMode === "unread"
-              ? "No unread alerts. Start Auto-Monitor or click Check One Event Now."
+              ? "No unread alerts. Click Auto-Run 10-Count DB Feed to test the live queue."
               : "No alerts recorded yet."}
           </div>
         ) : (
@@ -341,48 +405,54 @@ export default function Monitor({
 
       <section className="panel">
         <div className="panel-header">
-          <h2>Recent Activity Stream (Latest 12 Events)</h2>
+          <h2>SQLite Feed Queue (<code>activity_events</code> &mdash; Latest 25 Rows)</h2>
           <p className="muted">
-            Shows both automatic monitor events and manual simulations scored through the same pipeline.
+            Every row moves from <strong>PENDING</strong> &rarr; <strong>PROCESSED</strong> as the watcher picks it up from the database.
           </p>
         </div>
 
-        {recentEvents.length === 0 ? (
-          <div className="state-box">No events processed yet.</div>
+        {feedEvents.length === 0 ? (
+          <div className="state-box">No rows in SQLite <code>activity_events</code> yet.</div>
         ) : (
           <div className="table-wrap">
             <table className="data-table compact">
               <thead>
                 <tr>
-                  <th>Time</th>
-                  <th>Origin</th>
-                  <th>User</th>
-                  <th>Sensitivity</th>
-                  <th>Destination</th>
-                  <th>Anomaly</th>
-                  <th>Risk</th>
-                  <th>Action</th>
+                  <th>DB #</th>
+                  <th>Created</th>
                   <th>Source</th>
+                  <th>User</th>
+                  <th>Logins / After-hrs / USB / Files / Ext / Up</th>
+                  <th>Sensitivity &rarr; Destination</th>
+                  <th>Status</th>
+                  <th>Incident ID</th>
                 </tr>
               </thead>
               <tbody>
-                {recentEvents.map((ev) => (
+                {feedEvents.map((ev) => (
                   <tr key={ev.id}>
-                    <td className="nowrap">{formatTime(ev.timestamp)}</td>
                     <td>
-                      <span className="origin-tag">{ev.origin || "manual"}</span>
+                      <code>#{ev.id}</code>
                     </td>
-                    <td>{ev.user_name}</td>
-                    <td>{ev.sensitivity}</td>
-                    <td>{ev.destination}</td>
-                    <td className="num">{Number(ev.anomaly).toFixed(2)}</td>
-                    <td className="num">
-                      <strong>{Number(ev.risk).toFixed(1)}</strong>
+                    <td className="nowrap">{formatTime(ev.created_at)}</td>
+                    <td>
+                      <span className="origin-tag">{ev.source_tag}</span>
+                    </td>
+                    <td>{USER_NAMES[ev.user_id] || ev.user_id}</td>
+                    <td className="nowrap">
+                      {ev.activity.logins} / {ev.activity.after_hours_logins} /{" "}
+                      {ev.activity.usb_connects} / {ev.activity.files_copied} /{" "}
+                      {ev.activity.external_emails} / {ev.activity.uploads}
                     </td>
                     <td>
-                      <ActionBadge action={ev.action} />
+                      {ev.sensitivity} &rarr; {ev.destination}
                     </td>
-                    <td className="cell-sub">{ev.source}</td>
+                    <td>
+                      <span className={`db-status db-${(ev.status || "").toLowerCase()}`}>
+                        {ev.status}
+                      </span>
+                    </td>
+                    <td>{ev.incident_id ? <code>{ev.incident_id}</code> : <span className="muted">&mdash;</span>}</td>
                   </tr>
                 ))}
               </tbody>

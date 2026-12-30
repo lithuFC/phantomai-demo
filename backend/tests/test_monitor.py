@@ -135,3 +135,52 @@ def test_monitor_and_alerts_api_endpoints(isolated_store):
 
     missing = client.post("/alerts/does-not-exist/acknowledge")
     assert missing.status_code == 404
+
+
+def test_sqlite_feed_queue_pending_to_processed(isolated_store):
+    client = TestClient(app)
+
+    # Enqueue a real row into SQLite activity_events (PENDING)
+    enqueue = client.post(
+        "/feed/events",
+        json={
+            "user_id": "u1",
+            "activity": demo_data.ACTIVITY_PRESETS["suspicious"]["activity"],
+            "sensitivity": "Confidential",
+            "destination": "Personal upload",
+            "source_tag": "external_api",
+        },
+    )
+    assert enqueue.status_code == 200
+    event_id = enqueue.json()["id"]
+    assert enqueue.json()["status"] == "PENDING"
+
+    pending_res = client.get("/feed/events?status=PENDING")
+    assert pending_res.status_code == 200
+    assert pending_res.json()["counts"]["pending"] == 1
+
+    # Watcher pulls and processes strictly from SQLite
+    processed = monitor.monitor.process_next_pending_event()
+    assert processed is not None
+    assert processed["event_id"] == event_id
+    assert processed["incident"]["action"] == "Block"
+
+    after_res = client.get("/feed/events")
+    assert after_res.status_code == 200
+    assert after_res.json()["counts"]["pending"] == 0
+    assert after_res.json()["counts"]["processed"] == 1
+    assert after_res.json()["events"][0]["status"] == "PROCESSED"
+    assert after_res.json()["events"][0]["incident_id"] == processed["incident"]["id"]
+
+
+def test_auto_feed_ten_counts_api_and_stop(isolated_store):
+    client = TestClient(app)
+    res = client.post("/feed/auto-run", json={"count": 3, "interval_seconds": 1})
+    assert res.status_code == 200
+    assert res.json()["feeder_target"] == 3
+    assert res.json()["watcher_running"] is True
+
+    # Stop cleanly after verifying start
+    stopped = client.post("/feed/stop")
+    assert stopped.status_code == 200
+    monitor.monitor.stop()

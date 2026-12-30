@@ -63,7 +63,11 @@ export default function Layout({
           <div className="brand">
             <span className="brand-mark">PhantomAI</span>
             <span className={`monitor-pill ${isRunning ? "pill-live" : "pill-paused"}`}>
-              {isRunning ? `MONITORING (${monitorStatus.interval_seconds}s)` : "MONITOR PAUSED"}
+              {isRunning
+                ? monitorStatus.feeder_running
+                  ? `FEED ${monitorStatus.feeder_written}/${monitorStatus.feeder_target} + WATCHING DB`
+                  : "WATCHING DB"
+                : "WATCHER PAUSED"}
             </span>
           </div>
 

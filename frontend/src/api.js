@@ -79,3 +79,21 @@ export function acknowledgeAlert(id) {
 export function acknowledgeAllAlerts() {
   return request("/alerts/acknowledge-all", { method: "POST" });
 }
+
+export function fetchFeedEvents(status, limit = 30) {
+  const params = new URLSearchParams();
+  if (status) params.set("status", status);
+  params.set("limit", String(limit));
+  return request(`/feed/events?${params.toString()}`);
+}
+
+export function startAutoFeed(count = 10, intervalSeconds = 2) {
+  return request("/feed/auto-run", {
+    method: "POST",
+    body: JSON.stringify({ count, interval_seconds: intervalSeconds }),
+  });
+}
+
+export function stopAutoFeed() {
+  return request("/feed/stop", { method: "POST" });
+}

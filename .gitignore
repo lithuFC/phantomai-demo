@@ -18,6 +18,9 @@ frontend/.vite/
 
 # Runtime demo storage (optional local state)
 backend/data/store.json
+backend/data/*.db
+backend/data/*.db-wal
+backend/data/*.db-shm
 
 # OS / Editor
 .DS_Store

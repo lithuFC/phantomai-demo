@@ -774,6 +774,47 @@ select:focus {
   opacity: 0.65;
 }
 
+.num-sm {
+  width: 72px;
+  padding: 6px 8px;
+}
+
+.cli-hint {
+  margin-top: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--border-light);
+  background-color: #f9fafb;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.db-status {
+  display: inline-block;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 800;
+  border: 2px solid var(--border);
+  letter-spacing: 0.03em;
+}
+
+.db-pending {
+  background-color: var(--warn-bg);
+  border-color: var(--warn-bd);
+  color: var(--warn-fg);
+}
+
+.db-processed {
+  background-color: var(--allow-bg);
+  border-color: var(--allow-bd);
+  color: var(--allow-fg);
+}
+
+.db-error {
+  background-color: var(--block-bg);
+  border-color: var(--block-bd);
+  color: var(--block-fg);
+}
+
 @media (max-width: 980px) {
   .simulate-grid,
   .charts-grid {

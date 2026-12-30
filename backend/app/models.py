@@ -23,8 +23,21 @@ class AnalyzeRequest(BaseModel):
     destination: Literal["Approved storage", "Unknown", "Personal upload"]
 
 
+class FeedEventRequest(BaseModel):
+    user_id: str = Field(..., min_length=1)
+    activity: ActivityInput
+    sensitivity: Literal["Public", "Internal", "Confidential", "Highly Confidential"]
+    destination: Literal["Approved storage", "Unknown", "Personal upload"]
+    source_tag: str = Field(default="external_api", min_length=1, max_length=40)
+
+
+class AutoFeedRequest(BaseModel):
+    count: int = Field(default=10, ge=1, le=100)
+    interval_seconds: int = Field(default=2, ge=1, le=60)
+
+
 class MonitorStartRequest(BaseModel):
-    interval_seconds: int = Field(default=6, ge=2, le=60)
+    interval_seconds: float = Field(default=1.0, ge=0.5, le=60.0)
 
 
 class IncidentResponse(BaseModel):

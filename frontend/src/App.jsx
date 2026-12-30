@@ -86,13 +86,14 @@ export default function App() {
       }
       firstPollDoneRef.current = true;
 
+      const feedSig = `${status.events_processed}:${status.feed_counts?.total ?? 0}:${status.feeder_written ?? 0}:${status.feeder_running ? 1 : 0}`;
       if (
         lastSeenEventCountRef.current !== -1 &&
-        status.events_processed !== lastSeenEventCountRef.current
+        feedSig !== lastSeenEventCountRef.current
       ) {
         setRefreshToken((n) => n + 1);
       }
-      lastSeenEventCountRef.current = status.events_processed;
+      lastSeenEventCountRef.current = feedSig;
     } catch {
       // Errors are surfaced cleanly by the active page panels
     }

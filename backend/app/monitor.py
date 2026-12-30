@@ -1,17 +1,18 @@
-"""Automatic background activity monitor and early-warning notifier.
+"""Decoupled SQLite Feed Watcher, Auto-Feed Producer, and Early-Warning Notifier.
 
-This module continuously evaluates simulated demo activity events through the
-exact same pipeline as manual simulation:
+Architecture:
+    [Producer: auto-feeder OR external backend/feed_writer.py OR POST /feed/events]
+            |
+            v   INSERT INTO activity_events (..., status='PENDING')
+    [Local SQLite DB: backend/data/phantomai.db]
+            |
+            v   Watcher polls PENDING rows
+    [scorer.score(history, today) -> fuzzy_engine.evaluate(...)]
+            |
+            v   INSERT incidents + alerts, UPDATE activity_events SET status='PROCESSED'
 
-    event -> scorer.score(history, today) -> fuzzy_engine.evaluate(...) -> storage
-
-It adds a proactive early-warning layer that raises alerts when:
-- An event triggers Block (Critical alert) or Hold (Pre-Exfiltration alert)
-- An event triggers Warn (Watch alert)
-- A user's risk score is escalating rapidly (+15 points jump vs prior event,
-  or 3 consecutive rising events), catching risk *before* it reaches Block.
-
-All streamed events are strictly fictional demo data.
+This proves the watcher genuinely reads and reacts to live database changes
+without any external DB keys or credentials.
 """
 
 from __future__ import annotations
@@ -23,24 +24,28 @@ from typing import Any
 
 from . import demo_data, fuzzy_engine, scorer, storage
 
-DEFAULT_INTERVAL_SECONDS = 6
-MIN_INTERVAL_SECONDS = 2
+DEFAULT_WATCH_INTERVAL_SECONDS = 1.0
+DEFAULT_FEED_INTERVAL_SECONDS = 2
+DEFAULT_FEED_COUNT = 10
+MIN_FEED_COUNT = 1
+MAX_FEED_COUNT = 100
+MIN_INTERVAL_SECONDS = 1
 MAX_INTERVAL_SECONDS = 60
 
 TREND_JUMP_THRESHOLD = 15.0
 
-# Weighted mix of demo event profiles so reviewers see normal baseline traffic
-# punctuated by gradual drift and occasional suspicious/severe spikes.
 _SCENARIO_WEIGHTS: list[tuple[str, float]] = [
-    ("routine", 0.42),
-    ("rising_drift", 0.28),
-    ("suspicious_spike", 0.20),
+    ("routine", 0.35),
+    ("rising_drift", 0.30),
+    ("suspicious_spike", 0.25),
     ("severe_exfil", 0.10),
 ]
 
 
-def _generate_demo_event(user: dict[str, Any], scenario: str | None = None) -> dict[str, Any]:
-    """Generate a single realistic demo activity event anchored to a user's baseline."""
+def generate_demo_event(
+    user: dict[str, Any], scenario: str | None = None
+) -> dict[str, Any]:
+    """Generate a single realistic demo activity row anchored to a user's baseline."""
     history = user["history"]
     avg = {
         field: sum(h[field] for h in history) / len(history)
@@ -101,7 +106,7 @@ def _generate_demo_event(user: dict[str, Any], scenario: str | None = None) -> d
         destination = "Personal upload"
 
     return {
-        "user": user,
+        "user_id": user["id"],
         "scenario": scenario,
         "activity": activity,
         "sensitivity": sensitivity,
@@ -114,13 +119,10 @@ def evaluate_and_notify(
     activity: dict[str, int],
     sensitivity: str,
     destination: str,
-    origin: str = "monitor",
+    origin: str = "db_watcher",
     scenario: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Run scoring + fuzzy evaluation, persist incident, and emit proactive alerts.
-
-    Returns (incident, created_alerts).
-    """
+    """Run scoring + fuzzy evaluation, persist incident, and emit proactive alerts."""
     prior_incidents = storage.list_user_recent_incidents(user["id"], limit=3)
 
     score_result = scorer.score(user["history"], activity)
@@ -258,50 +260,142 @@ def evaluate_and_notify(
 
 
 class ActivityMonitor:
-    """Thread-safe background loop monitoring simulated demo user activity."""
+    """Decoupled SQLite watcher + bounded auto-feed producer (default 10 counts)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._running = False
-        self._interval = DEFAULT_INTERVAL_SECONDS
+
+        # DB Watcher state (consumer)
+        self._watch_stop = threading.Event()
+        self._watch_thread: threading.Thread | None = None
+        self._watching = False
+        self._watch_interval = DEFAULT_WATCH_INTERVAL_SECONDS
         self._events_processed = 0
         self._last_event_at: str | None = None
         self._last_incident_id: str | None = None
         self._last_error: str | None = None
 
-    def start(self, interval_seconds: int = DEFAULT_INTERVAL_SECONDS) -> dict[str, Any]:
-        clamped = max(MIN_INTERVAL_SECONDS, min(MAX_INTERVAL_SECONDS, int(interval_seconds)))
+        # Auto-Feed Producer state (writes rows into activity_events)
+        self._feed_stop = threading.Event()
+        self._feed_thread: threading.Thread | None = None
+        self._feeding = False
+        self._feed_target = DEFAULT_FEED_COUNT
+        self._feed_written = 0
+        self._feed_interval = DEFAULT_FEED_INTERVAL_SECONDS
+
+    def start(self, interval_seconds: float = DEFAULT_WATCH_INTERVAL_SECONDS) -> dict[str, Any]:
+        """Start the SQLite DB watcher loop."""
+        clamped = max(0.5, min(float(MAX_INTERVAL_SECONDS), float(interval_seconds)))
         with self._lock:
-            self._interval = clamped
-            if self._running and self._thread and self._thread.is_alive():
+            self._watch_interval = clamped
+            if self._watching and self._watch_thread and self._watch_thread.is_alive():
                 return self._status_locked()
-            self._stop_event.clear()
-            self._running = True
+            self._watch_stop.clear()
+            self._watching = True
             self._last_error = None
-            self._thread = threading.Thread(
-                target=self._run_loop, name="phantomai-monitor", daemon=True
+            self._watch_thread = threading.Thread(
+                target=self._watch_loop, name="phantomai-db-watcher", daemon=True
             )
-            self._thread.start()
+            self._watch_thread.start()
             return self._status_locked()
 
     def stop(self) -> dict[str, Any]:
+        """Pause the SQLite DB watcher (and any running auto-feeder)."""
+        self.stop_auto_feed()
         with self._lock:
-            self._running = False
-            self._stop_event.set()
-            thread = self._thread
+            self._watching = False
+            self._watch_stop.set()
+            thread = self._watch_thread
         if thread and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
         with self._lock:
             return self._status_locked()
+
+    def start_auto_feed(
+        self,
+        count: int = DEFAULT_FEED_COUNT,
+        interval_seconds: int = DEFAULT_FEED_INTERVAL_SECONDS,
+    ) -> dict[str, Any]:
+        """Write `count` rows into SQLite `activity_events` and ensure watcher is running."""
+        clamped_count = max(MIN_FEED_COUNT, min(MAX_FEED_COUNT, int(count)))
+        clamped_interval = max(
+            MIN_INTERVAL_SECONDS, min(MAX_INTERVAL_SECONDS, int(interval_seconds))
+        )
+
+        # Ensure consumer watcher is active so rows are grabbed automatically
+        self.start(interval_seconds=1.0)
+
+        with self._lock:
+            if self._feeding and self._feed_thread and self._feed_thread.is_alive():
+                return self._status_locked()
+            self._feed_stop.clear()
+            self._feeding = True
+            self._feed_target = clamped_count
+            self._feed_written = 0
+            self._feed_interval = clamped_interval
+            self._feed_thread = threading.Thread(
+                target=self._feed_loop,
+                args=(clamped_count, clamped_interval),
+                name="phantomai-auto-feeder",
+                daemon=True,
+            )
+            self._feed_thread.start()
+            return self._status_locked()
+
+    def stop_auto_feed(self) -> dict[str, Any]:
+        """Stop the auto-feed producer early."""
+        with self._lock:
+            self._feeding = False
+            self._feed_stop.set()
+            thread = self._feed_thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        with self._lock:
+            return self._status_locked()
+
+    def process_next_pending_event(self) -> dict[str, Any] | None:
+        """Pull strictly the oldest PENDING row from SQLite, score it, and update status."""
+        event = storage.fetch_next_pending_event()
+        if event is None:
+            return None
+
+        user = demo_data.get_user_by_id(event["user_id"])
+        if user is None:
+            msg = f"Unknown user_id '{event['user_id']}' in feed row #{event['id']}."
+            storage.mark_event_error(event["id"], msg)
+            with self._lock:
+                self._last_error = msg
+            return None
+
+        try:
+            incident, alerts = evaluate_and_notify(
+                user=user,
+                activity=event["activity"],
+                sensitivity=event["sensitivity"],
+                destination=event["destination"],
+                origin=event["source_tag"],
+            )
+        except Exception as exc:
+            msg = str(exc)
+            storage.mark_event_error(event["id"], msg)
+            with self._lock:
+                self._last_error = msg
+            raise
+
+        storage.mark_event_processed(event["id"], incident["id"])
+        with self._lock:
+            self._events_processed += 1
+            self._last_event_at = datetime.now(timezone.utc).isoformat()
+            self._last_incident_id = incident["id"]
+            self._last_error = None
+        return {"event_id": event["id"], "incident": incident, "alerts": alerts}
 
     def step_once(
         self,
         user_id: str | None = None,
         scenario: str | None = None,
     ) -> dict[str, Any]:
-        """Process a single simulated monitoring tick immediately."""
+        """Enqueue one event into SQLite and immediately process the next PENDING row."""
         user = (
             demo_data.get_user_by_id(user_id)
             if user_id
@@ -310,49 +404,93 @@ class ActivityMonitor:
         if user is None:
             raise ValueError(f"Unknown demo user: {user_id}")
 
-        event = _generate_demo_event(user, scenario=scenario)
-        try:
-            incident, alerts = evaluate_and_notify(
-                user=event["user"],
-                activity=event["activity"],
-                sensitivity=event["sensitivity"],
-                destination=event["destination"],
-                origin="monitor",
-                scenario=event["scenario"],
-            )
-        except scorer.ScorerError as exc:
-            with self._lock:
-                self._last_error = str(exc)
-            raise
+        ev = generate_demo_event(user, scenario=scenario)
+        inserted = storage.insert_activity_event(
+            user_id=ev["user_id"],
+            activity=ev["activity"],
+            sensitivity=ev["sensitivity"],
+            destination=ev["destination"],
+            source_tag="manual_step",
+        )
+        processed = self.process_next_pending_event()
+        if processed is None:
+            return {"event": inserted, "incident": None, "alerts": []}
+        return {"event": inserted, **processed}
 
-        with self._lock:
-            self._events_processed += 1
-            self._last_event_at = datetime.now(timezone.utc).isoformat()
-            self._last_incident_id = incident["id"]
-            self._last_error = None
-        return {"incident": incident, "alerts": alerts}
-
-    def _run_loop(self) -> None:
-        while not self._stop_event.is_set():
+    def _watch_loop(self) -> None:
+        while not self._watch_stop.is_set():
             try:
-                self.step_once()
+                result = self.process_next_pending_event()
+                # Drain queued rows quickly without stalling between them
+                if result is not None:
+                    continue
             except Exception as exc:  # pragma: no cover - defensive loop guard
                 with self._lock:
                     self._last_error = str(exc)
             with self._lock:
-                wait_seconds = self._interval
-            self._stop_event.wait(timeout=wait_seconds)
+                wait_s = self._watch_interval
+            self._watch_stop.wait(timeout=wait_s)
+
+    def _feed_loop(self, target_count: int, interval_seconds: int) -> None:
+        # Scripted progression across the 10-count run so reviewers reliably see
+        # routine baseline -> rising drift -> Hold -> Block escalation in SQLite.
+        scripted_tail = [
+            "routine",
+            "routine",
+            "rising_drift",
+            "rising_drift",
+            "suspicious_spike",
+            "routine",
+            "rising_drift",
+            "suspicious_spike",
+            "severe_exfil",
+            "routine",
+        ]
+        try:
+            for idx in range(target_count):
+                if self._feed_stop.is_set():
+                    break
+                # Keep early escalating rows focused on a user so trend warnings trigger clearly
+                if idx < 5:
+                    user = demo_data.DEMO_USERS[0]
+                else:
+                    user = demo_data.DEMO_USERS[idx % len(demo_data.DEMO_USERS)]
+                scenario = scripted_tail[idx] if idx < len(scripted_tail) else None
+                ev = generate_demo_event(user, scenario=scenario)
+                storage.insert_activity_event(
+                    user_id=ev["user_id"],
+                    activity=ev["activity"],
+                    sensitivity=ev["sensitivity"],
+                    destination=ev["destination"],
+                    source_tag="auto_feed",
+                )
+                with self._lock:
+                    self._feed_written += 1
+                if idx < target_count - 1:
+                    self._feed_stop.wait(timeout=interval_seconds)
+        finally:
+            with self._lock:
+                self._feeding = False
 
     def _status_locked(self) -> dict[str, Any]:
+        counts = storage.count_events_by_status()
         return {
-            "running": self._running,
-            "interval_seconds": self._interval,
-            "events_processed": self._events_processed,
+            "running": self._watching,
+            "watcher_running": self._watching,
+            "interval_seconds": self._watch_interval,
+            "events_processed": counts["processed"],
+            "session_processed": self._events_processed,
             "last_event_at": self._last_event_at,
             "last_incident_id": self._last_incident_id,
             "last_error": self._last_error,
             "unread_alerts": storage.count_unread_alerts(),
-            "notice": "Monitoring simulated demo activity stream (not real endpoint telemetry).",
+            "feeder_running": self._feeding,
+            "feeder_target": self._feed_target,
+            "feeder_written": self._feed_written,
+            "feeder_interval_seconds": self._feed_interval,
+            "feed_counts": counts,
+            "db_path": str(storage.get_db_path()),
+            "notice": "Local SQLite database feed (no database keys required).",
         }
 
     def status(self) -> dict[str, Any]:
