@@ -80,12 +80,11 @@ Edit `backend/.env`:
 ```env
 GEMINI_API_KEY=your_real_key_here
 GEMINI_MODEL=gemini-3.8-flash
-DEMO_OFFLINE=false
 ```
 
+- A valid `GEMINI_API_KEY` is **required**. There is no offline fallback.
 - Never commit `backend/.env` (it is already in `.gitignore`).
-- If the Gemini API fails and `DEMO_OFFLINE=false`, the API returns an HTTP 502 error so the dashboard shows the real failure.
-- Set `DEMO_OFFLINE=true` **only** if you need an offline fallback; those results are explicitly labeled `"offline fallback"`.
+- If `GEMINI_API_KEY` is missing or the Gemini API call fails, the backend returns HTTP `502` and the dashboard displays the exact error message.
 
 Start the API server:
 
@@ -119,7 +118,7 @@ This verifies:
 - All **27 Mamdani fuzzy rules** against their exact expected centroids
 - Sensitivity/trust mappings and action boundary thresholds (`<30 Allow`, `30–<50 Warn`, `50–<75 Hold`, `>=75 Block`)
 - Input validation and monotonicity
-- `scorer.py` range validation, reason cap (`<= 3`), error behavior, and `"offline fallback"` labeling
+- `scorer.py` strict Gemini API key requirement, range validation, reason cap (`<= 3`), and error behavior
 - All 5 FastAPI endpoints and Hold-only approve/reject rules
 
 ---

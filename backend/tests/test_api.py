@@ -11,9 +11,8 @@ from app.main import app
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
-    store_file = tmp_path / "store.json"
-    monkeypatch.setenv("PHANTOM_STORE_PATH", str(store_file))
-    monkeypatch.setenv("DEMO_OFFLINE", "true")
+    store_file = tmp_path / "store.db"
+    monkeypatch.setenv("PHANTOM_DB_PATH", str(store_file))
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     return TestClient(app)
 

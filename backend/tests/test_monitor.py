@@ -11,9 +11,8 @@ from app.main import app
 
 @pytest.fixture()
 def isolated_store(tmp_path, monkeypatch):
-    store_file = tmp_path / "store.json"
-    monkeypatch.setenv("PHANTOM_STORE_PATH", str(store_file))
-    monkeypatch.setenv("DEMO_OFFLINE", "true")
+    store_file = tmp_path / "store.db"
+    monkeypatch.setenv("PHANTOM_DB_PATH", str(store_file))
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     yield store_file
     monitor.monitor.stop()
@@ -81,7 +80,16 @@ def test_block_emits_critical_alert(isolated_store, monkeypatch):
     assert any(a["severity"] == "CRITICAL" for a in alerts)
 
 
-def test_monitor_and_alerts_api_endpoints(isolated_store):
+def test_monitor_and_alerts_api_endpoints(isolated_store, monkeypatch):
+    monkeypatch.setattr(
+        scorer,
+        "score",
+        lambda history, today: {
+            "anomaly": 0.55,
+            "reasons": ["Mocked Gemini response for endpoint test."],
+            "source": "gemini (mock)",
+        },
+    )
     client = TestClient(app)
 
     status = client.get("/monitor/status")
@@ -137,7 +145,16 @@ def test_monitor_and_alerts_api_endpoints(isolated_store):
     assert missing.status_code == 404
 
 
-def test_sqlite_feed_queue_pending_to_processed(isolated_store):
+def test_sqlite_feed_queue_pending_to_processed(isolated_store, monkeypatch):
+    monkeypatch.setattr(
+        scorer,
+        "score",
+        lambda history, today: {
+            "anomaly": 0.95,
+            "reasons": ["Mocked Gemini response for queue test."],
+            "source": "gemini (mock)",
+        },
+    )
     client = TestClient(app)
 
     # Enqueue a real row into SQLite activity_events (PENDING)

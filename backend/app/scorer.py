@@ -1,4 +1,4 @@
-"""Behavioral anomaly scorer for PhantomAI.
+"""Behavioral anomaly scorer for PhantomAI (Gemini API required).
 
 Contract:
     score(history, today) -> {"anomaly": float (0..1), "reasons": list[str] (<=3), "source": str}
@@ -7,6 +7,7 @@ This module is intentionally isolated so an LSTM Autoencoder can replace the
 Gemini API stand-in later without modifying the API, fuzzy engine, or frontend.
 
 IMPORTANT:
+- A valid GEMINI_API_KEY in backend/.env is REQUIRED. There is no offline fallback.
 - The scorer evaluates ONLY behavioral deviation (today vs 5-day history).
 - It never receives data sensitivity, destination, or trust level, and it never
   decides the final risk score or action.
@@ -33,21 +34,11 @@ ACTIVITY_FIELDS: tuple[str, ...] = (
     "uploads",
 )
 
-FIELD_LABELS: dict[str, str] = {
-    "logins": "logins",
-    "after_hours_logins": "after-hours logins",
-    "usb_connects": "USB connects",
-    "files_copied": "files copied",
-    "external_emails": "external emails",
-    "uploads": "uploads",
-}
-
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-OFFLINE_SOURCE_LABEL = "offline fallback"
 
 
 class ScorerError(RuntimeError):
-    """Raised when the anomaly scorer fails or returns an invalid result."""
+    """Raised when GEMINI_API_KEY is missing, the API call fails, or output is invalid."""
 
 
 class AnomalyScoreSchema(BaseModel):
@@ -61,10 +52,6 @@ class AnomalyScoreSchema(BaseModel):
         ...,
         description="Up to 3 concise plain-English reasons explaining how today deviates from the 5-day baseline.",
     )
-
-
-def _is_offline_enabled() -> bool:
-    return os.getenv("DEMO_OFFLINE", "false").strip().lower() in {"1", "true", "yes"}
 
 
 def _validate_output(anomaly: Any, reasons: Any, source: str) -> dict[str, Any]:
@@ -120,12 +107,18 @@ def _build_prompt(history: list[dict[str, Any]], today: dict[str, Any]) -> str:
     )
 
 
-def _score_with_gemini(history: list[dict[str, Any]], today: dict[str, Any]) -> dict[str, Any]:
+def score(history: list[dict[str, Any]], today: dict[str, Any]) -> dict[str, Any]:
+    """Score today's behavioral activity against the 5-day normal history using Gemini.
+
+    Always reloads backend/.env check via os.getenv so a missing key fails immediately
+    with ScorerError (no offline fallback).
+    """
+    load_dotenv(override=False)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key or api_key == "your_gemini_api_key_here":
         raise ScorerError(
-            "GEMINI_API_KEY is not configured in backend/.env. "
-            "Set a valid key, or set DEMO_OFFLINE=true to use the offline fallback."
+            "GEMINI_API_KEY is required and not set in backend/.env. "
+            "Add your real Gemini API key to backend/.env and restart the backend."
         )
 
     model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
@@ -165,73 +158,3 @@ def _score_with_gemini(history: list[dict[str, Any]], today: dict[str, Any]) -> 
         raise ScorerError(f"Gemini API JSON missing required fields: {parsed!r}")
 
     return _validate_output(parsed["anomaly"], parsed["reasons"], source=f"gemini ({model})")
-
-
-def _score_offline_fallback(history: list[dict[str, Any]], today: dict[str, Any]) -> dict[str, Any]:
-    """Deterministic statistical fallback used ONLY when DEMO_OFFLINE=true."""
-    if not history:
-        raise ScorerError("Cannot score offline without baseline history.")
-
-    deviations: list[tuple[float, str]] = []
-    # Weights reflect relative exfiltration relevance of each behavioral feature
-    weights: dict[str, float] = {
-        "logins": 0.6,
-        "after_hours_logins": 1.3,
-        "usb_connects": 1.3,
-        "files_copied": 1.2,
-        "external_emails": 1.1,
-        "uploads": 1.2,
-    }
-
-    weighted_sum = 0.0
-    total_weight = sum(weights.values())
-
-    for field in ACTIVITY_FIELDS:
-        vals = [float(h.get(field, 0)) for h in history]
-        mean = sum(vals) / len(vals)
-        variance = sum((v - mean) ** 2 for v in vals) / len(vals)
-        std = math.sqrt(variance)
-        # Floor scale so near-zero baselines still produce sensible relative spikes
-        scale = max(std, mean * 0.5, 1.0)
-        current = float(today.get(field, 0))
-        excess = max(0.0, current - mean)
-        ratio = excess / scale
-
-        # Smoothly saturate each feature contribution into [0, 1]
-        feature_score = 1.0 - math.exp(-0.32 * ratio)
-        weighted_sum += feature_score * weights[field]
-
-        if excess >= 1.0 or ratio >= 1.0:
-            label = FIELD_LABELS[field]
-            deviations.append(
-                (
-                    feature_score * weights[field],
-                    f"{label.capitalize()} rose to {int(current)} (baseline avg {mean:.1f}).",
-                )
-            )
-
-    raw_score = weighted_sum / total_weight
-    # Stretch gently so routine days stay low and multi-metric bursts approach 1.0
-    anomaly = min(1.0, max(0.0, raw_score * 1.18))
-
-    deviations.sort(key=lambda item: item[0], reverse=True)
-    reasons = [text for _, text in deviations[:3]]
-    if not reasons:
-        reasons = ["All activity counts are within the user's 5-day baseline range."]
-
-    return _validate_output(anomaly, reasons, source=OFFLINE_SOURCE_LABEL)
-
-
-def score(history: list[dict[str, Any]], today: dict[str, Any]) -> dict[str, Any]:
-    """Score today's behavioral activity against the 5-day normal history.
-
-    Uses the Gemini API by default. Falls back to the deterministic offline
-    scorer ONLY when the environment variable ``DEMO_OFFLINE`` is set to true.
-    """
-    if _is_offline_enabled():
-        try:
-            return _score_with_gemini(history, today)
-        except ScorerError:
-            return _score_offline_fallback(history, today)
-
-    return _score_with_gemini(history, today)
