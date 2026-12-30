@@ -5,15 +5,15 @@ from __future__ import annotations
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import demo_data, fuzzy_engine, scorer, storage
-from .models import AnalyzeRequest, IncidentResponse
+from . import demo_data, monitor, scorer, storage
+from .models import AnalyzeRequest, IncidentResponse, MonitorStartRequest
 
 SCORER_BANNER = "Demo scorer: Gemini API. LSTM Autoencoder not yet implemented."
 
 app = FastAPI(
     title="PhantomAI First Review Demo API",
     description=SCORER_BANNER,
-    version="0.1.0",
+    version="0.2.0",
 )
 
 app.add_middleware(
@@ -42,44 +42,22 @@ def get_users() -> dict:
 
 @app.post("/analyze", response_model=IncidentResponse)
 def analyze_activity(payload: AnalyzeRequest) -> dict:
-    """Score today's activity with scorer.py, compute fuzzy risk, and store incident."""
+    """Score today's activity with scorer.py, compute fuzzy risk, store incident & alerts."""
     user = demo_data.get_user_by_id(payload.user_id)
     if user is None:
         raise HTTPException(status_code=404, detail=f"Unknown demo user: {payload.user_id}")
 
-    today_activity = payload.activity.model_dump()
-
     try:
-        score_result = scorer.score(user["history"], today_activity)
+        incident, _alerts = monitor.evaluate_and_notify(
+            user=user,
+            activity=payload.activity.model_dump(),
+            sensitivity=payload.sensitivity,
+            destination=payload.destination,
+            origin="manual",
+        )
     except scorer.ScorerError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    sensitivity_value = fuzzy_engine.SENSITIVITY_MAP[payload.sensitivity]
-    trust_value = fuzzy_engine.TRUST_MAP[payload.destination]
-
-    fuzzy_result = fuzzy_engine.evaluate(
-        anomaly=score_result["anomaly"],
-        sensitivity=sensitivity_value,
-        trust=trust_value,
-    )
-
-    incident = storage.add_incident(
-        {
-            "user_id": user["id"],
-            "user_name": user["name"],
-            "department": user["department"],
-            "activity": today_activity,
-            "sensitivity": payload.sensitivity,
-            "sensitivity_value": sensitivity_value,
-            "destination": payload.destination,
-            "trust_value": trust_value,
-            "anomaly": score_result["anomaly"],
-            "reasons": score_result["reasons"],
-            "source": score_result["source"],
-            "risk": fuzzy_result["risk"],
-            "action": fuzzy_result["action"],
-        }
-    )
     return incident
 
 
@@ -116,3 +94,60 @@ def reject_incident(incident_id: str) -> dict:
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found.")
     return updated
+
+
+# --- Automatic Monitoring & Early-Warning Notifier ---
+
+
+@app.get("/monitor/status")
+def get_monitor_status() -> dict:
+    """Return live status of the background activity monitor and unread alert count."""
+    return monitor.monitor.status()
+
+
+@app.post("/monitor/start")
+def start_monitor(payload: MonitorStartRequest | None = None) -> dict:
+    """Start the automatic background demo activity monitor."""
+    interval = payload.interval_seconds if payload else monitor.DEFAULT_INTERVAL_SECONDS
+    return monitor.monitor.start(interval_seconds=interval)
+
+
+@app.post("/monitor/stop")
+def stop_monitor() -> dict:
+    """Pause the automatic background demo activity monitor."""
+    return monitor.monitor.stop()
+
+
+@app.post("/monitor/step")
+def step_monitor() -> dict:
+    """Run one simulated monitoring tick immediately and return incident + alerts."""
+    try:
+        return monitor.monitor.step_once()
+    except scorer.ScorerError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/alerts")
+def get_alerts(acknowledged: bool | None = Query(default=None)) -> dict:
+    """Return early-warning and action alerts, optionally filtered by acknowledged flag."""
+    alerts = storage.list_alerts(acknowledged=acknowledged)
+    return {
+        "alerts": alerts,
+        "unread_count": storage.count_unread_alerts(),
+    }
+
+
+@app.post("/alerts/{alert_id}/acknowledge")
+def ack_alert(alert_id: str) -> dict:
+    """Acknowledge a single alert."""
+    updated = storage.acknowledge_alert(alert_id)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found.")
+    return updated
+
+
+@app.post("/alerts/acknowledge-all")
+def ack_all_alerts() -> dict:
+    """Acknowledge all currently unread alerts."""
+    count = storage.acknowledge_all_alerts()
+    return {"acknowledged_count": count}

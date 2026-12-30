@@ -129,10 +129,25 @@ This verifies:
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/users` | Returns the 4 demo users, 5-day baselines, options, and presets |
-| `POST` | `/analyze` | Calls `scorer.score()`, evaluates fuzzy risk, stores incident |
+| `POST` | `/analyze` | Calls `scorer.score()`, evaluates fuzzy risk, stores incident & alerts |
 | `GET` | `/incidents?action=` | Lists stored incidents, optionally filtered by `Allow`/`Warn`/`Hold`/`Block` |
 | `POST` | `/incidents/{id}/approve` | Approves a `Hold` incident |
 | `POST` | `/incidents/{id}/reject` | Rejects a `Hold` incident |
+| `GET` | `/monitor/status` | Returns running state, interval, events checked, unread alerts |
+| `POST` | `/monitor/start` | Starts continuous simulated monitoring (`interval_seconds`: 2–60) |
+| `POST` | `/monitor/stop` | Pauses background monitoring |
+| `POST` | `/monitor/step` | Evaluates one simulated demo event immediately |
+| `GET` | `/alerts?acknowledged=` | Lists early-warning and action alerts |
+| `POST` | `/alerts/{id}/acknowledge` | Acknowledges a single alert |
+| `POST` | `/alerts/acknowledge-all` | Acknowledges all unread alerts |
+
+### Early-Warning Notifier Rules
+
+The automatic monitor (`backend/app/monitor.py`) evaluates a simulated demo stream through the exact same `scorer.score()` → `fuzzy_engine.evaluate()` pipeline and raises alerts **before** data loss happens:
+- **ESCALATING** (Early Warning): user risk jumps `>= +15` points vs. their previous event (or rises for 3 consecutive events) while still below `Block (75)`
+- **MEDIUM** (Watch): `Warn` (`30–<50`)
+- **HIGH** (Pre-Exfiltration Hold): `Hold` (`50–<75`) — paused for human Approve/Reject
+- **CRITICAL**: `Block` (`>=75`) — automatically blocked
 
 ---
 

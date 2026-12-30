@@ -23,6 +23,10 @@ class AnalyzeRequest(BaseModel):
     destination: Literal["Approved storage", "Unknown", "Personal upload"]
 
 
+class MonitorStartRequest(BaseModel):
+    interval_seconds: int = Field(default=6, ge=2, le=60)
+
+
 class IncidentResponse(BaseModel):
     id: str
     timestamp: str
@@ -41,3 +45,5 @@ class IncidentResponse(BaseModel):
     action: Literal["Allow", "Warn", "Hold", "Block"]
     review_status: str
     reviewed_at: str | None = None
+    origin: str = "manual"
+    scenario: str | None = None

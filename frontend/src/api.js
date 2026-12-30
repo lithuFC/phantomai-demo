@@ -44,3 +44,38 @@ export function approveIncident(id) {
 export function rejectIncident(id) {
   return request(`/incidents/${encodeURIComponent(id)}/reject`, { method: "POST" });
 }
+
+export function fetchMonitorStatus() {
+  return request("/monitor/status");
+}
+
+export function startMonitor(intervalSeconds) {
+  return request("/monitor/start", {
+    method: "POST",
+    body: JSON.stringify({ interval_seconds: intervalSeconds }),
+  });
+}
+
+export function stopMonitor() {
+  return request("/monitor/stop", { method: "POST" });
+}
+
+export function stepMonitor() {
+  return request("/monitor/step", { method: "POST" });
+}
+
+export function fetchAlerts(acknowledged) {
+  const qs =
+    acknowledged === undefined || acknowledged === null
+      ? ""
+      : `?acknowledged=${acknowledged ? "true" : "false"}`;
+  return request(`/alerts${qs}`);
+}
+
+export function acknowledgeAlert(id) {
+  return request(`/alerts/${encodeURIComponent(id)}/acknowledge`, { method: "POST" });
+}
+
+export function acknowledgeAllAlerts() {
+  return request("/alerts/acknowledge-all", { method: "POST" });
+}
